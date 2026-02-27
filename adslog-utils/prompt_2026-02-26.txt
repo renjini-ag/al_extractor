@@ -1,0 +1,262 @@
+﻿You are GitHub Copilot. Create a clean, working rebuild for the ads_event.log pipeline in a Python stdlib-only project named adslog-utils. Generate a complete, minimal-but-solid implementation that compiles and passes tests.
+
+# SCOPE
+Focus only on ADS events (adevents/ads_event.log). Omit sys_ts completely; use app_ts only. Provide:
+1) tokenization from raw log lines
+2) per-second collector (app_ts prefix match)
+3) Session to Break aggregation across the whole file
+4) Break-centric lookup (filter by break id)
+5) CLI subcommand and unit tests
+
+# INPUT FORMAT (must support)
+Lines look like:
+  <any text ignored> ADS: <app_ts> - <EventName>:<comma-separated payload>
+
+Examples:
+  "Feb 26 21:01:28  ADS: 2026-02-26 21:01:28,980 - AdBreakResult:NoCueReceived, FDSWHD, 1, 23080889, 1, 6, 1772139688624, 0, d5ace1d9-7e48-4af7-ba75-2f95a5028c41_detail"
+  "Feb 16 22:33:56 ADS: 2026-02-16 22:33:56,170 - Playlist:20, 0, 23041209, 0, 30000, ,"
+  "Feb 17 05:42:49  ADS: 2026-02-17 05:42:49,929 - Tier2AdEntered:21, 1363, 23009817, 105236870, 1, 2, 1771306969709, 1771281771922, 1, 1, 78d41a4c-8728-48bc-ba7d-cd931db9fd57_detail, 90727551.140115554142208"
+  "Feb 17 12:13:18  ADS: 2026-02-17 12:13:18,140 - Playlist:15, 0, 23015291, 2, 60000, 105399775, 105446094, 30000, 30000"
+  "Feb 17 12:21:01  ADS: 2026-02-17 12:21:01,642 - Entered:0, 15, 3900947, 105399775, 23015291, 1, 0, 1771330861, 59692, 1, 1"
+
+We only care about:
+  BreakDescriptor
+  Playlist
+  Cue
+  AdBreakResult
+  Entered, Tier2AdEntered
+  Exited,  Tier2AdExited
+
+# TOKEN POSITIONS (indexing 0..N) -- implement tolerant parsing
+Playlist:        session_id=token[0], break_id=token[2], total_ads=token[3], duration_ms=token[4]
+                 If total_ads > 0: ad_ids=tokens[5..5+total_ads-1], ad_durations=tokens[5+total_ads..5+2*total_ads-1]
+                 LEAP=True if last token is empty string
+BreakDescriptor: session_id=token[1], break_id=token[3]
+Cue:             session_id=token[1], break_id=token[3]
+Entered:         session_id=token[1], ad_id=token[3], break_id=token[4]
+Tier2AdEntered:  session_id=token[0], channel_id=token[1], break_id=token[2], ad_id=token[3], exttxid=last token ending in _detail
+Exited:          session_id=token[1], break_id=token[3], ad_id=token[4]
+Tier2AdExited:   session_id=token[0], channel_id=token[1], break_id=token[2], ad_id=token[3], exttxid=last token ending in _detail
+AdBreakResult:   status=token[0], network=token[1], session_id=token[2], break_id=token[3], exttxid=last token (keep full string as-is, including _detail suffix)
+
+Rules:
+- All int conversions must be safe: return None if invalid/missing.
+- Trim spaces around tokens; keep empty tokens (for LEAP).
+- Robust to trailing commas.
+- Never raise on malformed lines.
+
+# PROJECT STRUCTURE (create these files)
+adslog-utils/
++-- adslog_parser/
+|   +-- __init__.py
+|   +-- events/
+|       +-- __init__.py
+|       +-- tokenizers.py
+|       +-- ads_event_parser.py
+|       +-- aggregator.py
++-- cli/
+|   +-- __init__.py
+|   +-- adslog.py
++-- tests/
+    +-- test_ads_tokenizers.py
+    +-- test_ads_event_parser_per_second.py
+    +-- test_ads_aggregator.py
+    +-- test_ads_break_lookup.py
+
+# FILE CONTENTS & CONTRACTS
+
+## adslog_parser/__init__.py
+- Empty or minimal docstring.
+
+## adslog_parser/events/__init__.py
+- Empty or minimal docstring.
+
+## adslog_parser/events/tokenizers.py
+- Implement:
+  - parse_line(line: str) -> dict | None
+    * Regex: ignore anything before "ADS:", then capture:
+      app_ts (YYYY-MM-DD HH:MM:SS,mmm), event (letters/digits), payload_raw (rest)
+    * Return {"app_ts": str, "event": str, "payload_raw": str}
+    * Return None if not matched
+  - split_tokens(payload_raw: str) -> list[str]
+    * payload_raw.split(","); strip() each; DO NOT drop empty strings
+  - safe_int(x: str | None) -> int | None
+    * returns None if x is None or not an integer
+
+## adslog_parser/events/ads_event_parser.py
+- Implement:
+  - match_second(app_ts: str, target_app_second: str | None) -> bool
+    * return target_app_second and app_ts.startswith(target_app_second)
+  - parse_playlist(tokens: list[str]) -> dict:
+    {
+      "ad_session_id": int|None,
+      "break_id": int|None,
+      "total_ads": int,
+      "duration_ms": int|None,
+      "duration_sec": int|None,
+      "leap": bool,
+      "ad_list": [ {"ad_id": int|None, "duration_ms": int|None}, ... ]
+    }
+    * For non-LEAP playlists with total_ads > 0:
+      ad_ids start at tokens[5], ad_durations start at tokens[5 + total_ads]
+    * duration_sec = duration_ms // 1000 if duration_ms present
+    * leap = (last token == "")
+  - parse_adbreak_result(tokens: list[str]) -> dict:
+    {
+      "status": str|None,
+      "network": str|None,
+      "session_id": int|None,
+      "break_id": int|None,
+      "exttxid": str|None
+    }
+    * exttxid = last token, kept exactly as-is (do NOT strip _detail)
+  - extract_ids(event: str, tokens: list[str]) -> dict:
+    * best-effort return {"session_id": int|None, "break_id": int|None, "ad_id": int|None}
+    * use the token index map above; never raise
+  - collect_events_at_second(lines: list[str], target_app_second: str | None) -> list[dict]
+    * For each parse_line->tokens, if match_second->True and event in allowed set:
+      return normalized dict:
+      {
+        "kind": event,
+        "app_ts": app_ts,
+        "session_id": ...,
+        "break_id": ...,
+        "ad_id": ...,
+        "details": {...}
+      }
+    * DO NOT filter AdBreakResult by status (keep all statuses)
+
+## adslog_parser/events/aggregator.py
+- Build nested dict keyed by strings:
+  {
+    "<session_id>": {
+      "<break_id>": {
+        "first_seen_app": str|None,
+        "playlist": dict|None,
+        "break_descriptor": str|None,
+        "cues": [ {"app_ts": str, "raw": str} ... ],
+        "adbreak_results": [ {"app_ts": str, "status": str|None, "network": str|None,
+                              "exttxid": str|None, "raw": str} ... ],
+        "adbreak_result_latest": dict|None,
+        "adbreak_result_success": dict|None,
+        "entries": [ {
+            "kind": str,
+            "ad_id": int|None,
+            "app_ts": str,
+            "channel_id": int|None,
+            "exttxid": str|None,
+            "raw": str
+          } ... ],
+        "exits": [ {
+            "kind": str,
+            "ad_id": int|None,
+            "app_ts": str,
+            "channel_id": int|None,
+            "exttxid": str|None,
+            "raw": str
+          } ... ],
+        "derived": {
+          "unique_ads": int,
+          "entry_exit_pairs": int,
+          "durations_per_ad": { "<ad_id>": float_seconds, ... },
+          "anomalies": list[str]
+        }
+      }
+    }
+  }
+
+- Implement:
+  - _find_exttxid(tokens): return last token ending with '_detail', else None
+  - aggregate_all(lines: list[str]) -> dict
+    * Tier2AdEntered/Tier2AdExited: store channel_id=token[1], exttxid=_find_exttxid(tokens)
+    * playlist dict stores ad_list parsed from token positions above
+    * adbreak_results include raw payload
+    * append AdBreakResult all statuses; update latest + latest-success (status=="SpliceSuccess")
+    * derived: unique_ads, FIFO durations_per_ad, entry_exit_pairs, anomalies
+  - aggregate_for_break(lines: list[str], break_id: str) -> dict
+
+## cli/__init__.py
+- Empty file (makes cli a proper Python package).
+
+## cli/adslog.py
+- events subcommand with flags: --in, --out, --app-second, --aggregate, --break, --json
+- Behavior precedence: --break > --aggregate > --app-second > print hint
+- Sort sessions and breaks numerically when printing.
+- Use only ASCII in header strings (no Unicode).
+- Write output file as UTF-8; print to console with errors="replace".
+
+  OUTPUT FORMAT -- human-readable label style (_lbl helper: 18-char left-aligned label):
+
+    Aggregation / Break-centric:
+      === ADS Aggregation (Session -> Break) ===         [or Break Summary]
+      Session <sid>
+        Break <bid>
+          --- Playlist ---
+            Event              - Playlist
+            app_ts             - <app_ts>
+            Session id         - <sid>
+            Break id           - <bid>
+            Total ads          - <n>
+            Break duration     - <ms> ms (<sec>s)
+            LEAP               - <True|False>
+            Ad 1               - <ad_id>       [only if total_ads > 0]
+            Ad 1 duration      - <ms> ms
+            ...
+          --- BreakDescriptor ---   [only if present, first 120 chars]
+          --- Cues (<n>) ---        [only if cues exist]
+          --- AdBreakResults (<n>) ---
+            [SpliceSuccess] (<n>):
+              app_ts  / Network  / Exttxid
+            [NoCueReceived] (<n>):
+              app_ts  / Network  / Exttxid
+            [AdRequestFailed] (<n>):
+              app_ts  / Network  / Exttxid
+            [Other] (<n>):
+              app_ts  / Network  / Exttxid  (with status label)
+          --- Entries (<n>) ---
+            [Tier2AdEntered]
+              Event / app_ts / Session id / Channel id / Break id / Ad id / Exttxid
+            [Entered]
+              Event / app_ts / Session id / Break id / Ad id
+          --- Exits (<n>) ---
+            [Tier2AdExited]
+              Event / app_ts / Session id / Channel id / Break id / Ad id / Exttxid
+            [Exited]
+              Event / app_ts / Session id / Break id / Ad id
+          --- Derived ---
+            Unique ads / Entry/exit pairs / Durations per ad / Anomalies
+
+## tests/test_ads_tokenizers.py
+- parse_line returns correct fields for all 8 event kinds.
+- No ADS: or invalid timestamp -> None.
+- split_tokens keeps empty trailing token (LEAP).
+- safe_int handles None, "", float string, valid int.
+
+## tests/test_ads_event_parser_per_second.py
+- 9 lines at "2026-02-05 19:08:18", 1 excluded line at :19.
+- collect_events_at_second returns exactly 9 events.
+- AdBreakResult statuses present (SpliceSuccess, NoCueReceived, AdRequestFailed known; others fall to [Other]).
+- Entered: break_id=token[4]; Exited: break_id=token[3], ad_id=token[4].
+- Tier2AdEntered: session=token[0], channel=token[1], break=token[2], ad=token[3].
+
+## tests/test_ads_aggregator.py
+- Session 25 / Break 22931351:
+  Playlist LEAP, total_ads=0, duration_sec=60.
+  Two Entered + two Exited (ad_ids 3001, 3002); durations computed; no anomalies.
+  NoCueReceived then SpliceSuccess.
+- Verify all fields, latest==SpliceSuccess, unique_ads==2, pairs==2.
+
+## tests/test_ads_break_lookup.py
+- 2 breaks (23080889, 99999999); query 23080889 -> only that break.
+- exttxid preserves _detail suffix.
+- query "000000" -> {}.
+
+# NON-FUNCTIONAL
+- Python >= 3.10, standard library only.
+- Pure, small functions with docstrings; never crash on bad tokens.
+- Deterministic output (sort sessions then breaks numerically).
+- Omit sys_ts everywhere.
+- cli/__init__.py required for: python -m cli.adslog events ...
+- Output UTF-8; console print with errors="replace"; no Unicode in header strings.
+
+Generate all files now.

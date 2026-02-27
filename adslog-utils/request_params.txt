@@ -1,0 +1,26 @@
+=== URL Request Parameters ===
+_fw_did = 5b9cd84f-3ab9-416e-a164-c27f2e2a4a5d
+_fw_vcid2 = JV6FJa2X1rR5ceMaDFpr1w==
+adid = 5b9cd84f-3ab9-416e-a164-c27f2e2a4a5d
+attnid = stb003
+bid = 23066986
+bt = 0
+channelid = 5630
+d = genie
+dur = 14400
+dvadid = 5b9cd84f-3ab9-416e-a164-c27f2e2a4a5d
+e = prod
+exttxid = b8c461bc-0581-4787-b6f9-b2fb4748db3e_detail
+gpp = DBABLA~BVVqqqqqAACA
+gpp_sid = 7
+hhid = JV6FJa2X1rR5ceMaDFpr1w==
+m = live
+maxd = 60
+metr = 1063
+mind = 60
+p = dtve_stb
+rt = prefetch
+seq = 7
+sessionid = 5
+u = JV6FJa2X1rR5ceMaDFpr1w==
+ut = dtve_stb

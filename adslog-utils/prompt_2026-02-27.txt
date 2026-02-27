@@ -1,0 +1,333 @@
+You are GitHub Copilot. Extend the existing adslog-utils project (stdlib-only) with two new CLI subcommands: "params" and "creatives". Both extend cli/adslog.py and add new parser packages under adslog_parser/. Generate complete, minimal-but-solid implementations that compile and pass tests.
+
+# SCOPE
+Add two subcommands to the existing "python -m cli.adslog" CLI:
+  1) params   -- extract URL request parameters from a wrapped log block
+  2) creatives -- extract VMAP/VAST creative metadata from an XML block in the log
+
+The existing "events" subcommand and all its modules are unchanged.
+
+# SUBCOMMAND 1 -- URL REQUEST PARAMETER EXTRACTION
+
+## Purpose
+A log file contains a multi-line HTTP request URL (possibly wrapped across lines).
+Extract the URL, parse its query string, and write key = value pairs to an output file.
+
+## Input format
+Lines look like:
+  https://some-ads-server.com/ads?param1=val1&param2=val2
+    &param3=val3
+    &param4=val4
+  Server Time: 42ms
+  Http Code: 200
+
+URL continuation lines have no leading keyword; stop collecting when a stop marker is hit.
+
+Stop markers (case-insensitive prefix check):
+  "server time", "http code", "<?xml", "<vmap", "<vast"
+
+## CLI usage
+  python -m cli.adslog params --in <logfile> --out <outfile> [--dup-policy first|list]
+
+  --dup-policy  How to handle duplicate query keys:
+                "first" (default): keep first value as a plain string
+                "list": keep all values as a list
+
+  Exit codes: 0 = success, 2 = input file not found or no URL found in file
+
+## Output file format
+  === URL Request Parameters ===
+  key = value
+  key = value
+  ...
+
+  Keys are sorted alphabetically. Values are plain strings (dup-policy=first) or
+  bracketed lists (dup-policy=list).
+
+## PROJECT STRUCTURE (new files)
+adslog_parser/url_params/
+  __init__.py
+  validators.py
+  url_finder.py
+  query_extractor.py
+  writer.py
+
+## FILE CONTENTS & CONTRACTS
+
+### adslog_parser/url_params/validators.py
+- is_stop_marker(line: str, stop_markers: list[str]) -> bool
+  * Case-insensitive: line.lstrip().lower().startswith(marker.lower()) for any marker
+  * Default stop_markers: ["server time", "http code", "<?xml", "<vmap", "<vast"]
+- looks_like_param_line(line: str) -> bool
+  * True if any of "http", "=", "&", "?" appears in the line (case-insensitive)
+
+### adslog_parser/url_params/url_finder.py
+- find_first_url_index(lines: list[str]) -> int | None
+  * Return 0-based index of first line containing both "http" and "?"
+  * Return None if not found
+- collect_wrapped_url(lines: list[str], start_index: int,
+                      stop_markers: list[str]) -> str
+  * Join lines[start_index], lines[start_index+1], ... stripping whitespace
+  * Stop (exclude) when is_stop_marker or line is blank after strip
+  * Return the joined URL string
+
+### adslog_parser/url_params/query_extractor.py
+- parse_query_params(url: str, duplicate_policy: str = "first") -> OrderedDict
+  * Use urllib.parse.urlparse + parse_qs to extract query parameters
+  * Sort keys alphabetically
+  * duplicate_policy="first": value is str (first value only)
+  * duplicate_policy="list": value is list[str] (all values)
+  * Return collections.OrderedDict
+
+### adslog_parser/url_params/writer.py
+- write_params(params: OrderedDict, out_path: str) -> None
+  * Write UTF-8 text:
+    === URL Request Parameters ===
+    key = value
+    key = value
+    ...
+
+## TESTS: tests/test_url_params.py
+- validators:
+  * is_stop_marker matches "Server Time: 10ms", "HTTP CODE: 200", "<?xml", "<VMAP"
+  * is_stop_marker does not match plain log lines
+  * looks_like_param_line detects http, =, &, ? in line; not plain text
+- url_finder:
+  * find_first_url_index finds correct index; returns None if no URL
+  * collect_wrapped_url joins multi-line URL; stops at stop marker; stops at blank line
+- query_extractor:
+  * parse_query_params returns sorted OrderedDict
+  * dup-policy "first" returns plain strings
+  * dup-policy "list" returns lists
+  * URL with no query string returns empty OrderedDict
+- writer:
+  * write_params creates file with correct header and key=value lines
+
+
+# SUBCOMMAND 2 -- VMAP/VAST CREATIVE EXTRACTION
+
+## Purpose
+A log file may contain a VMAP or VAST XML block after the HTTP response.
+Parse the XML, extract per-creative metadata, and write a human-readable summary.
+
+## Input format
+The XML block starts at the first line whose stripped content (case-insensitive) begins with:
+  "<?xml", "<vmap:vmap", "<vmap", "<vast"
+
+All lines from that point to end-of-file are treated as the XML.
+
+## CLI usage
+  python -m cli.adslog creatives --in <logfile> --out <outfile>
+
+  Exit codes: 0 = success, 2 = input file not found or no XML block found
+
+## VAST XML STRUCTURE (critical)
+In VAST XML the <Impression> element is a direct child of <InLine> or <Wrapper>,
+NOT a child of <Creative>. The correct hierarchy is:
+
+  <VAST>
+    <Ad id="...">
+      <InLine>
+        <Impression>http://...</Impression>    <-- at InLine level
+        <Impression>http://...</Impression>
+        <Creatives>
+          <Creative id="..." AdID="...">
+            <Linear>
+              <Duration>HH:MM:SS</Duration>
+              <MediaFiles>
+                <MediaFile>http://...</MediaFile>
+              </MediaFiles>
+              <TrackingEvents>
+                <Tracking event="start">http://...</Tracking>
+                <Tracking event="firstQuartile">http://...</Tracking>
+                <Tracking event="midpoint">http://...</Tracking>
+                <Tracking event="thirdQuartile">http://...</Tracking>
+                <Tracking event="complete">http://...</Tracking>
+              </TrackingEvents>
+            </Linear>
+          </Creative>
+        </Creatives>
+      </InLine>
+    </Ad>
+  </VAST>
+
+IMPORTANT: Impressions are collected from <Impression> direct children of <InLine>/<Wrapper>
+and then shared with ALL <Creative> elements in that same <Ad>. Do NOT look for
+<Impression> inside <Creative>.
+
+URLs inside CDATA sections (e.g., <Impression><![CDATA[https://...]]></Impression>)
+must be captured: xml.etree.ElementTree automatically strips CDATA wrappers,
+so element.text will contain the plain URL.
+
+## Extracted fields per creative
+  creative_id  -- "id" attribute of <Creative>
+  ad_id        -- "AdID" attribute of <Creative>
+  duration     -- text of <Linear><Duration>
+  media_url    -- text of the LAST <MediaFile> under the creative
+  impressions  -- list of http-URLs from <Impression> direct children of <InLine>/<Wrapper>
+  tracking     -- dict keyed by event name -> list[str] of http-URLs
+                  events tracked: start, firstQuartile, midpoint, thirdQuartile, complete
+
+## Output file format
+  === Creatives Extracted ===
+
+  Creative ID: <id>  |  Ad ID: <ad_id>  |  Duration: <duration>
+  MediaFile: <media_url>
+  Default Impressions (<count>):
+    1. <url>
+    2. <url>
+    ...
+    - None          [if count == 0]
+  Tracking URLs:
+    start (<count>):
+      1. <url>
+      ...
+      - None        [if count == 0]
+    firstQuartile (<count>):
+      ...
+    midpoint (<count>):
+      ...
+    thirdQuartile (<count>):
+      ...
+    complete (<count>):
+      ...
+
+  [blank line between creatives]
+
+## PROJECT STRUCTURE (new files)
+adslog_parser/creatives/
+  __init__.py
+  xml_finder.py
+  creative_extractor.py
+  writer.py
+
+## FILE CONTENTS & CONTRACTS
+
+### adslog_parser/creatives/xml_finder.py
+- find_xml_block(lines: list[str]) -> str | None
+  * Scan lines for first whose stripped value (lowercased) starts with any of:
+    "<?xml", "<vmap:vmap", "<vmap", "<vast"
+  * Return all lines from that index joined with "\n"
+  * Return None if not found
+
+### adslog_parser/creatives/creative_extractor.py
+- _local(tag: str) -> str
+  * Strip XML namespace: '{ns}Tag' -> 'Tag'
+- _iter_local(element, local_name: str) -> Iterator
+  * Yield all descendants where _local(child.tag) == local_name
+- _text(element) -> str
+  * Return element.text.strip() or "" if None/empty
+- extract_creatives(xml_text: str) -> list[dict]
+  * Parse with xml.etree.ElementTree.fromstring(); return [] on ParseError
+  * Iterate over <Ad> elements (namespace-agnostic via _iter_local)
+  * For each Ad, collect Impression URLs from DIRECT CHILDREN of <InLine>/<Wrapper>:
+      for container_tag in ("InLine", "Wrapper"):
+          for container_el in _iter_local(ad_el, container_tag):
+              for child in container_el:           # direct children only
+                  if _local(child.tag) == "Impression":
+                      url = _text(child)
+                      if url and url.startswith("http"):
+                          ad_impressions.append(url)
+  * These ad_impressions are shared with ALL Creative elements in that Ad
+  * For each Creative in the Ad:
+    - extract creative_id, ad_id, duration, media_url, tracking as described
+    - impressions = ad_impressions (shared from InLine level)
+  * Each dict: {"creative_id", "ad_id", "duration", "media_url", "impressions", "tracking"}
+
+### adslog_parser/creatives/writer.py
+- format_creatives(creatives: list[dict]) -> str
+  * Build the human-readable string per the output format above
+  * Numbered URLs with totals in parentheses; "- None" when list is empty
+- write_creatives(creatives: list[dict], out_path: str) -> None
+  * Write format_creatives() result as UTF-8
+
+## TESTS: tests/test_creatives_parser.py
+Shared test XML (_VAST_XML) must use CORRECT VAST structure:
+  - <Impression> at <InLine> level (NOT inside <Creative>)
+  - Use separate <Ad> elements if testing a creative with no impressions
+  Example:
+    <VAST version="3.0">
+      <Ad id="101">
+        <InLine>
+          <Error>http://error.example.com/err1</Error>
+          <Impression>http://imp.example.com/imp1</Impression>
+          <Creatives>
+            <Creative id="cre-1" AdID="ad-001"> ... </Creative>
+          </Creatives>
+        </InLine>
+      </Ad>
+      <Ad id="102">
+        <InLine>
+          <Creatives>
+            <Creative id="cre-2" AdID="ad-002"> ... </Creative>
+          </Creatives>
+        </InLine>
+      </Ad>
+    </VAST>
+
+Tests to cover:
+- find_xml_block: detects <?xml, <VMAP, <vmap:VMAP, <VAST; returns None if absent
+- extract_creatives: creative_id, ad_id, duration, last MediaFile URL
+- Default Impressions from <InLine> level only (NOT from <Error> or inner <Creative> tags)
+- <Error> tag URLs must NOT appear in impressions
+- CDATA-wrapped impression URLs are captured
+- Non-http impressions are ignored
+- Tracking events: all 5 events; empty lists for missing events
+- Namespace-agnostic parsing (ns2:VAST, etc.)
+- Malformed XML returns []
+- writer: header present, creative_id/ad_id/duration/media_url in output
+- writer: numbered URLs with "(N)" count in event labels; "- None" for empties
+
+## TESTS: tests/test_cli_params_creatives.py
+- CLI params: file-not-found exits 2; no URL exits 2; valid URL writes output
+- CLI creatives: file-not-found exits 2; no XML exits 2; valid XML writes creatives
+- Impression URL appears in --out file for creatives subcommand
+- Use CORRECT VAST structure in test XML (Impression at InLine level)
+
+
+# CLI EXTENSIONS: cli/adslog.py additions
+
+## params subcommand
+  def _cmd_params(args):
+    1. Read --in file (sys.exit(2) if not found)
+    2. find_first_url_index(lines) -> sys.exit(2) if None
+    3. collect_wrapped_url(lines, idx, stop_markers)
+    4. parse_query_params(url, args.dup_policy)
+    5. write_params(params, args.out)
+    6. Print summary to console with try/except UnicodeEncodeError
+
+  Argparse: subparser "params"
+    --in   required, dest="input_file"
+    --out  required, dest="output_file"
+    --dup-policy  choices=["first","list"], default="first", dest="dup_policy"
+
+## creatives subcommand
+  def _cmd_creatives(args):
+    1. Read --in file (sys.exit(2) if not found)
+    2. find_xml_block(lines) -> sys.exit(2) if None
+    3. extract_creatives(xml_text)
+    4. write_creatives(creatives, args.out)
+    5. Print summary to console with try/except UnicodeEncodeError
+
+  Argparse: subparser "creatives"
+    --in   required, dest="input_file"
+    --out  required, dest="output_file"
+
+## main() dispatch addition
+  elif args.command == "params":    _cmd_params(args)
+  elif args.command == "creatives": _cmd_creatives(args)
+
+## Console print pattern (no errors= kwarg on print)
+  try:
+      print(txt)
+  except UnicodeEncodeError:
+      print(txt.encode("ascii", errors="replace").decode("ascii"))
+
+
+# NON-FUNCTIONAL
+- Python >= 3.10, standard library only.
+- New stdlib imports allowed: urllib.parse, xml.etree.ElementTree, collections.OrderedDict
+- Pure, small functions with docstrings; never crash on bad input.
+- Output files UTF-8; console print via try/except UnicodeEncodeError.
+- All 136 tests (52 existing events + 32 url_params + 36 creatives + 15 cli) must pass.
+- Run with: python -m unittest discover -s tests -v
